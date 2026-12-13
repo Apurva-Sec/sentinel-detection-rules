@@ -1,0 +1,77 @@
+
+
+// Detect mailbox rules forwarding or redirecting emails
+// to external recipients.
+
+let InternalDomains = dynamic(["contoso.com", "contoso.onmicrosoft.com", "contoso.mail.onmicrosoft.com"]);
+OfficeActivity
+| where OfficeWorkload =~ "Exchange"
+| where Operation in~ (
+    "New-InboxRule",
+    "Set-InboxRule",
+    "UpdateInboxRules"
+)
+| extend RawProperties = todynamic(OperationProperties),
+         RawParameters = todynamic(Parameters)
+| mv-apply Property = RawProperties on (
+    summarize ParsedProperties =
+        make_bag(pack(tostring(Property.Name), Property.Value))
+)
+| mv-apply Parameter = RawParameters on (
+    summarize ParsedParameters =
+        make_bag(pack(tostring(Parameter.Name), Parameter.Value))
+)
+| extend RuleActions = todynamic(ParsedProperties.RuleActions)
+| mv-expand RuleAction = RuleActions
+| extend ActionType = tostring(RuleAction.ActionType)
+| extend ActionRecipients = RuleAction.Recipients
+| extend ForwardTo = ParsedParameters.ForwardTo,
+         RedirectTo = ParsedParameters.RedirectTo,
+         ForwardAsAttachmentTo = ParsedParameters.ForwardAsAttachmentTo
+| extend ForwardingTargets = pack_array(
+    ForwardTo,
+    RedirectTo,
+    ForwardAsAttachmentTo,
+    iff(
+        ActionType in~ ("Forward", "RedirectTo", "ForwardAsAttachment"),
+        ActionRecipients,
+        dynamic(null)
+    )
+)
+| mv-expand Target = ForwardingTargets
+| mv-expand Recipient = todynamic(Target)
+| extend Recipient = trim(@"[\s""']+", tostring(Recipient))
+| where isnotempty(Recipient)
+| extend RecipientDomain = tolower(
+    extract(@"@([^>\s;,\]]+)", 1, Recipient)
+)
+| where isnotempty(RecipientDomain)
+| where RecipientDomain !in~ (InternalDomains)
+| extend Platform = case(
+    RecordType == "ExchangeItem", "Outlook Desktop",
+    RecordType == "ExchangeAdmin", "Exchange Admin",
+    "Unknown"
+)
+| project
+    TimeGenerated,
+    MailboxOwner = MailboxOwnerUPN,
+    Recipient,
+    RecipientDomain,
+    ActionType,
+    RuleOperation = ParsedProperties.RuleOperation,
+    RuleName = coalesce(
+        tostring(ParsedProperties.RuleName),
+        tostring(ParsedParameters.Name)
+    ),
+    Client_IPAddress,
+    ClientInfoString,
+    Platform,
+    ClientProcessName,
+    ClientVersion,
+    ResultStatus,
+    Actor = UserId,
+    ExternalAccess,
+    Logon_Type,
+    RuleState = ParsedProperties.RuleState,
+    Operation
+| sort by TimeGenerated desc
